@@ -1,0 +1,302 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Create Android project files
+        run: |
+          set -e
+          mkdir -p $(dirname settings.gradle.kts)
+          cat > settings.gradle.kts << 'PINGER_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "Pinger"
+          include(":app")
+          PINGER_EOF
+          mkdir -p $(dirname build.gradle.kts)
+          cat > build.gradle.kts << 'PINGER_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          PINGER_EOF
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties << 'PINGER_EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          PINGER_EOF
+          mkdir -p $(dirname app/build.gradle.kts)
+          cat > app/build.gradle.kts << 'PINGER_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.pinger"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.pinger"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+          }
+          PINGER_EOF
+          mkdir -p $(dirname app/src/main/AndroidManifest.xml)
+          cat > app/src/main/AndroidManifest.xml << 'PINGER_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:label="Pinger"
+                  android:theme="@style/Theme.AppCompat.DayNight">
+
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".PingService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="Periodic network reachability check" />
+                  </service>
+              </application>
+          </manifest>
+          PINGER_EOF
+          mkdir -p $(dirname app/src/main/java/com/example/pinger/MainActivity.kt)
+          cat > app/src/main/java/com/example/pinger/MainActivity.kt << 'PINGER_EOF'
+          package com.example.pinger
+
+          import android.Manifest
+          import android.content.Intent
+          import android.os.Build
+          import android.os.Bundle
+          import android.text.InputType
+          import android.widget.*
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.ContextCompat
+
+          class MainActivity : AppCompatActivity() {
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                  }
+
+                  val prefs = getSharedPreferences("p", MODE_PRIVATE)
+
+                  val ip = EditText(this).apply {
+                      hint = "IP / Host"
+                      setText(prefs.getString("host", "1.1.1.1"))
+                  }
+                  val port = EditText(this).apply {
+                      hint = "Port"
+                      inputType = InputType.TYPE_CLASS_NUMBER
+                      setText(prefs.getInt("port", 443).toString())
+                  }
+                  val interval = EditText(this).apply {
+                      hint = "Interval (seconds, min 3)"
+                      inputType = InputType.TYPE_CLASS_NUMBER
+                      setText(prefs.getInt("interval", 10).toString())
+                  }
+                  val status = TextView(this).apply { text = "Stopped"; textSize = 18f }
+                  val start = Button(this).apply { text = "Start" }
+                  val stop = Button(this).apply { text = "Stop" }
+
+                  start.setOnClickListener {
+                      val h = ip.text.toString().trim()
+                      val p = port.text.toString().toIntOrNull() ?: 443
+                      val i = interval.text.toString().toIntOrNull() ?: 10
+                      prefs.edit().putString("host", h).putInt("port", p).putInt("interval", i).apply()
+                      ContextCompat.startForegroundService(
+                          this,
+                          Intent(this, PingService::class.java)
+                              .putExtra("host", h).putExtra("port", p).putExtra("interval", i)
+                      )
+                  }
+                  stop.setOnClickListener {
+                      startService(Intent(this, PingService::class.java).setAction(PingService.ACTION_STOP))
+                  }
+
+                  PingService.listener = { msg -> runOnUiThread { status.text = msg } }
+
+                  setContentView(LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 96, 48, 48)
+                      listOf(ip, port, interval, start, stop, status).forEach { addView(it) }
+                  })
+              }
+          }
+          PINGER_EOF
+          mkdir -p $(dirname app/src/main/java/com/example/pinger/PingService.kt)
+          cat > app/src/main/java/com/example/pinger/PingService.kt << 'PINGER_EOF'
+          package com.example.pinger
+
+          import android.app.*
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.net.ConnectivityManager
+          import android.os.Build
+          import android.os.IBinder
+          import androidx.core.app.NotificationCompat
+          import kotlinx.coroutines.*
+          import java.net.InetSocketAddress
+          import java.net.Socket
+
+          class PingService : Service() {
+
+              private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+              private var job: Job? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  val host = intent?.getStringExtra("host") ?: return START_NOT_STICKY
+                  val port = intent.getIntExtra("port", 443)
+                  val intervalMs = intent.getIntExtra("interval", 10).coerceAtLeast(3) * 1000L
+
+                  createChannel()
+                  val n = buildNotification("Pinging $host:$port ...")
+                  if (Build.VERSION.SDK_INT >= 34) {
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                  } else {
+                      startForeground(1, n)
+                  }
+
+                  job?.cancel()
+                  job = scope.launch {
+                      val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                      while (isActive) {
+                          val msg = if (cm.activeNetwork == null) {
+                              "No network"
+                          } else {
+                              val ms = ping(host, port)
+                              if (ms >= 0) "$host:$port  ${ms}ms" else "$host:$port  timeout"
+                          }
+                          listener?.invoke(msg)
+                          getSystemService(NotificationManager::class.java)
+                              .notify(1, buildNotification(msg))
+                          delay(intervalMs)
+                      }
+                  }
+                  return START_STICKY
+              }
+
+              // TCP connect ping (no root needed)
+              private fun ping(host: String, port: Int): Long {
+                  val start = System.nanoTime()
+                  return try {
+                      Socket().use { it.connect(InetSocketAddress(host, port), 3000) }
+                      (System.nanoTime() - start) / 1_000_000
+                  } catch (e: Exception) {
+                      -1
+                  }
+              }
+
+              private fun createChannel() {
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      val ch = NotificationChannel(CHANNEL, "Pinger", NotificationManager.IMPORTANCE_LOW)
+                      getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
+                  }
+              }
+
+              private fun buildNotification(text: String): Notification {
+                  val stop = PendingIntent.getService(
+                      this, 0,
+                      Intent(this, PingService::class.java).setAction(ACTION_STOP),
+                      PendingIntent.FLAG_IMMUTABLE
+                  )
+                  return NotificationCompat.Builder(this, CHANNEL)
+                      .setSmallIcon(android.R.drawable.stat_notify_sync)
+                      .setContentTitle("Pinger")
+                      .setContentText(text)
+                      .setOngoing(true)
+                      .setOnlyAlertOnce(true)
+                      .addAction(0, "Stop", stop)
+                      .build()
+              }
+
+              override fun onDestroy() {
+                  scope.cancel()
+                  listener?.invoke("Stopped")
+                  super.onDestroy()
+              }
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              companion object {
+                  const val ACTION_STOP = "STOP"
+                  private const val CHANNEL = "pinger"
+                  @Volatile var listener: ((String) -> Unit)? = null
+              }
+          }
+          PINGER_EOF
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pinger-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
